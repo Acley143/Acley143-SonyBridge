@@ -16,7 +16,7 @@ private enum Theme {
 
 @available(macOS 11.0, *)
 struct ContentView: View {
-    @StateObject private var model = HeadphonesModel()
+    @ObservedObject private var model = HeadphonesModel.shared
     @State private var showAbout = false
 
     var body: some View {

@@ -7,6 +7,8 @@ import Foundation
 import Combine
 
 final class HeadphonesModel: ObservableObject {
+    static let shared = HeadphonesModel()
+
     private let bridge = HeadphonesBridge()
 
     @Published var connected = false
