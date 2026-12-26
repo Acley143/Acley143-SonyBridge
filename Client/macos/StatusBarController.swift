@@ -40,9 +40,11 @@ final class StatusBarController: NSObject {
 
         model.$mode.sink { [weak self] _ in self?.onStateChanged() }.store(in: &cancellables)
         model.$connected.sink { [weak self] _ in self?.onStateChanged() }.store(in: &cancellables)
+        model.$connecting.sink { [weak self] _ in self?.onStateChanged() }.store(in: &cancellables)
         model.$deviceName.sink { [weak self] _ in self?.onStateChanged() }.store(in: &cancellables)
 
         registerHotKey()
+        model.startAutoReconnect()
     }
 
     private func onStateChanged() {
@@ -53,11 +55,12 @@ final class StatusBarController: NSObject {
     private func updateIcon() {
         guard let button = statusItem.button else { return }
         let symbol: String
-        switch (model.connected, model.mode) {
-        case (false, _): symbol = "headphones"
-        case (true, .noiseCanceling): symbol = "speaker.slash.fill"
-        case (true, .ambientSound): symbol = "wind"
-        case (true, .off): symbol = "headphones"
+        switch (model.connected, model.connecting, model.mode) {
+        case (false, true, _): symbol = "antenna.radiowaves.left.and.right"
+        case (false, false, _): symbol = "headphones"
+        case (true, _, .noiseCanceling): symbol = "speaker.slash.fill"
+        case (true, _, .ambientSound): symbol = "wind"
+        case (true, _, .off): symbol = "headphones.circle.fill"
         @unknown default: symbol = "headphones"
         }
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "SonyBridge")
@@ -66,7 +69,15 @@ final class StatusBarController: NSObject {
     private func rebuildMenu() {
         let menu = NSMenu()
 
-        let header = NSMenuItem(title: model.connected ? model.deviceName : "Not connected", action: nil, keyEquivalent: "")
+        let headerTitle: String
+        if model.connected {
+            headerTitle = model.deviceName
+        } else if model.connecting {
+            headerTitle = "Connecting…"
+        } else {
+            headerTitle = "Waiting for headphones…"
+        }
+        let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
@@ -77,8 +88,8 @@ final class StatusBarController: NSObject {
             menu.addItem(modeItem("Off", mode: .off))
             menu.addItem(.separator())
             menu.addItem(action("Disconnect", #selector(disconnect)))
-        } else {
-            menu.addItem(action(model.connecting ? "Connecting…" : "Connect Headphones", #selector(connect)))
+        } else if !model.connecting {
+            menu.addItem(action("Connect Manually…", #selector(connect)))
         }
 
         menu.addItem(.separator())

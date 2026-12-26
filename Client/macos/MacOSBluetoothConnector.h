@@ -39,4 +39,7 @@ private:
     void *rfcommDevice;
     void *rfcommchannel;
     std::thread uthread;
+    // Guards rfcommchannel: it's written from the connect thread and read from send()/isConnected(),
+    // which can run concurrently (e.g. a queued command landing right as the link drops).
+    std::mutex channelMutex;
 };

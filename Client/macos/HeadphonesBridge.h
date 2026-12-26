@@ -54,6 +54,11 @@ typedef NS_ENUM(NSInteger, SHCAmbientMode) {
 // completion is called on the main thread.
 - (void)scanAndConnectWithCompletion:(void (^)(BOOL ok, NSString * _Nullable error))completion;
 
+// Connects only if a Sony headset is already connected at the macOS Bluetooth layer. Never shows the
+// native picker, so it's safe to call silently in the background (app launch, periodic auto-reconnect).
+// completion(YES) on success; completion(NO) if nothing to connect to yet (not an error).
+- (void)silentReconnectWithCompletion:(void (^)(BOOL ok))completion;
+
 - (void)disconnect;
 
 // Pushes the desired ambient/NC state to the device on a background thread; completion on main thread.

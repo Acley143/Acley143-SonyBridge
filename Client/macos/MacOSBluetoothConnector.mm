@@ -64,6 +64,10 @@ int MacOSBluetoothConnector::send(char* buf, size_t length)
 #ifdef SHC_DEBUG_PROTOCOL
     _debugHexDump("send", buf, length);
 #endif
+    std::lock_guard<std::mutex> g(channelMutex);
+    if (!rfcommchannel) {
+        throw RecoverableException("Not connected (link dropped).", false);
+    }
     [(__bridge IOBluetoothRFCOMMChannel*)rfcommchannel writeSync:(void*)buf length:length];
     return (int)length;
 }
@@ -126,8 +130,13 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
         connectPromise.set_exception(excPtr);
         return;
     }
-    // store the channel
-    macOSBluetoothConnector->rfcommchannel = (__bridge void*) channel;
+    // Store the channel with its own retain (CFBridgingRetain), independent of this function's local
+    // `channel` variable - otherwise the ivar would dangle the moment this thread returns and ARC
+    // releases the local, even while the connection is still nominally "up".
+    {
+        std::lock_guard<std::mutex> g(macOSBluetoothConnector->channelMutex);
+        macOSBluetoothConnector->rfcommchannel = (void*)CFBridgingRetain(channel);
+    }
     macOSBluetoothConnector->protocolVersion = protocolVersion;
 
     macOSBluetoothConnector->running = true;
@@ -148,6 +157,11 @@ void MacOSBluetoothConnector::connectToMac(MacOSBluetoothConnector* macOSBluetoo
     lk.unlock();
 }
 void MacOSBluetoothConnector::connect(const std::string& addrStr){
+    // A stale connection (and its uthread) must be fully torn down first - reusing `uthread` or
+    // `rfcommchannel` while the old one is still alive races the old connect thread.
+    if (running) {
+        disconnect();
+    }
     // convert mac address to nsstring
     NSString *addressNSString = [NSString stringWithCString:addrStr.c_str() encoding:[NSString defaultCStringEncoding]];
     // get device based on mac address
@@ -236,11 +250,17 @@ void MacOSBluetoothConnector::disconnect() noexcept
     uthread.join();
 }
 void MacOSBluetoothConnector::closeConnection() {
-    // get the channel
+    std::lock_guard<std::mutex> g(channelMutex);
+    if (!rfcommchannel) return;
     IOBluetoothRFCOMMChannel *chan = (__bridge IOBluetoothRFCOMMChannel*) rfcommchannel;
     [chan setDelegate: nil];
     // close the channel
     [chan closeChannel];
+    // Balances the CFBridgingRetain in connectToMac. Without this, rfcommchannel dangles once the
+    // connect thread's local `channel` var (the only other owner) goes out of scope and ARC frees it -
+    // any later send()/isConnected() call would then be a use-after-free.
+    CFRelease((CFTypeRef)rfcommchannel);
+    rfcommchannel = nullptr;
 }
 
 
@@ -248,6 +268,8 @@ bool MacOSBluetoothConnector::isConnected() noexcept
 {
     if (!running)
         return false;
+    std::lock_guard<std::mutex> g(channelMutex);
+    if (!rfcommchannel) return false;
     IOBluetoothRFCOMMChannel *chan = (__bridge IOBluetoothRFCOMMChannel*) rfcommchannel;
     return chan.isOpen;
 }

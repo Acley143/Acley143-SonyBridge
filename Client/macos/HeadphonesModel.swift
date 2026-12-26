@@ -45,8 +45,14 @@ final class HeadphonesModel: ObservableObject {
 
     private var pollTimer: Timer?
     private var dynamicTimer: Timer?
+    private var autoReconnectTimer: Timer?
+
+    // Set when the user explicitly disconnects, so the background auto-reconnect loop backs off
+    // until they ask to connect again. Cleared on any successful connect.
+    private var manualDisconnect = false
 
     func connect() {
+        manualDisconnect = false
         connecting = true
         errorMessage = nil
         // Defer so SwiftUI can render the "Connecting…" state before the modal picker blocks the main thread.
@@ -54,12 +60,45 @@ final class HeadphonesModel: ObservableObject {
             self.bridge.scanAndConnect { ok, error in
                 self.connecting = false
                 if ok {
-                    self.syncFromBridge()
-                    self.startWatchingConnection()
-                    self.refreshStatus()
-                    self.startDynamicPolling()
+                    self.onConnected()
                 } else if let error = error {
                     self.errorMessage = error
+                }
+            }
+        }
+    }
+
+    private func onConnected() {
+        syncFromBridge()
+        startWatchingConnection()
+        refreshStatus()
+        startDynamicPolling()
+    }
+
+    // Seamless, AirPods-style connect: call once at app launch. Silently attaches to the headset the
+    // moment macOS reports it connected, and keeps retrying in the background with no picker, no
+    // button press, no interruption - including after the headset drops the link and comes back.
+    func startAutoReconnect() {
+        attemptSilentReconnect()
+        autoReconnectTimer?.invalidate()
+        autoReconnectTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.attemptSilentReconnect()
+        }
+    }
+
+    private var reconnectInFlight = false
+
+    private func attemptSilentReconnect() {
+        guard !connected, !connecting, !manualDisconnect, !reconnectInFlight else { return }
+        reconnectInFlight = true
+        // The underlying connect attempt pumps a run loop and can take a few seconds; do it off the
+        // main thread so a background retry never freezes the UI, unlike the explicit picker-driven connect.
+        DispatchQueue.global(qos: .utility).async {
+            self.bridge.silentReconnect { [weak self] ok in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.reconnectInFlight = false
+                    if ok { self.onConnected() }
                 }
             }
         }
@@ -150,6 +189,7 @@ final class HeadphonesModel: ObservableObject {
     }
 
     func disconnect() {
+        manualDisconnect = true
         stopWatchingConnection()
         stopDynamicPolling()
         bridge.disconnect()

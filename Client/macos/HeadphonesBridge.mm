@@ -126,16 +126,64 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
     return NO;
 }
 
-- (void)scanAndConnectWithCompletion:(void (^)(BOOL, NSString * _Nullable))completion {
-    // Prefer the already system-connected Sony headset (Sony-app "My Device" behaviour) and skip the
-    // native picker, which shows a confusing empty list when nothing is connected.
-    IOBluetoothDevice *device = nil;
+// The already system-connected Sony headset (Sony-app "My Device" behaviour), or nil.
+static IOBluetoothDevice * _Nullable SHCFindConnectedSonyDevice(void) {
     for (IOBluetoothDevice *paired in [IOBluetoothDevice pairedDevices]) {
         if ([paired isConnected] && SHCLooksLikeSonyHeadset([paired name])) {
-            device = paired;
-            break;
+            return paired;
         }
     }
+    return nil;
+}
+
+// Connect/disconnect must never run concurrently with an in-flight command (applyMode, setEqualizer,
+// etc. all run on _cmdQueue) - that's what let a queued command land on a just-torn-down channel and
+// crash. Funnel both through the same serial queue so they're strictly ordered.
+- (BOOL)connectToDevice:(IOBluetoothDevice *)device {
+    __block BOOL ok = NO;
+    dispatch_sync(_cmdQueue, ^{
+        ok = [self connectToDeviceSync:device];
+    });
+    return ok;
+}
+
+- (BOOL)connectToDeviceSync:(IOBluetoothDevice *)device {
+    try {
+        _bt->connect([[device addressString] UTF8String]);
+    } catch (RecoverableException &exc) {
+        return NO;
+    }
+
+    // A real RFCOMM open (SDP + link setup, sometimes with encryption renegotiation) can take a few
+    // seconds; pump the run loop until it lands or we give up.
+    int timeout = 80;
+    while (!_bt->isConnected() && timeout >= 0) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        timeout--;
+    }
+
+    if (!_bt->isConnected()) {
+        _bt->disconnect();
+        return NO;
+    }
+
+    _deviceName = [device nameOrAddress];
+    _deviceMac = [device addressString];
+    _hp = std::make_unique<Headphones>(*_bt);
+    return YES;
+}
+
+- (void)silentReconnectWithCompletion:(void (^)(BOOL))completion {
+    if (self.connected) { completion(YES); return; }
+    IOBluetoothDevice *device = SHCFindConnectedSonyDevice();
+    if (!device) { completion(NO); return; }
+    completion([self connectToDevice:device]);
+}
+
+- (void)scanAndConnectWithCompletion:(void (^)(BOOL, NSString * _Nullable))completion {
+    // Prefer the already system-connected Sony headset and skip the native picker, which shows a
+    // confusing empty list when nothing is connected.
+    IOBluetoothDevice *device = SHCFindConnectedSonyDevice();
 
     if (!device) {
         // Fall back to the native picker if we can't auto-identify a connected Sony device.
@@ -152,39 +200,21 @@ static BOOL SHCLooksLikeSonyHeadset(NSString *name) {
         return;
     }
 
-    try {
-        _bt->connect([[device addressString] UTF8String]);
-    } catch (RecoverableException &exc) {
-        completion(NO, @(exc.what()));
+    if (![self connectToDevice:device]) {
+        completion(NO, @"Couldn't connect. Make sure the headphones are on and paired in macOS Bluetooth settings.");
         return;
     }
-
-    // A real RFCOMM open (SDP + link setup, sometimes with encryption renegotiation) can take a few
-    // seconds; pump the run loop until it lands or we give up.
-    int timeout = 80;
-    while (!_bt->isConnected() && timeout >= 0) {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        timeout--;
-    }
-
-    if (!_bt->isConnected()) {
-        _bt->disconnect();
-        completion(NO, @"Connection timed out.");
-        return;
-    }
-
-    _deviceName = [device nameOrAddress];
-    _deviceMac = [device addressString];
-    _hp = std::make_unique<Headphones>(*_bt);
     completion(YES, nil);
 }
 
 - (void)disconnect {
-    if (_bt) _bt->disconnect();
-    _hp.reset();
-    _deviceName = nil;
-    _deviceMac = nil;
-    _initialized = NO;
+    dispatch_sync(_cmdQueue, ^{
+        if (self->_bt) self->_bt->disconnect();
+        self->_hp.reset();
+        self->_deviceName = nil;
+        self->_deviceMac = nil;
+        self->_initialized = NO;
+    });
 }
 
 - (void)refreshStatusWithCompletion:(void (^)(void))completion {
